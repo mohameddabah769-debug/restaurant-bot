@@ -281,6 +281,31 @@ app.patch('/api/orders/:id', requireToken, (req, res) => {
 
 /* ---------- واتساب ---------- */
 let client = null;
+/* مسح أقفال Chromium القديمة قبل تشغيل الواتساب.
+   البروفايل بقى على volume دائم، فأقفال الجلسة القديمة بتفضل موجودة بعد الريدبلوي
+   والكونتينر الجديد ما يقدرش يفتح البروفايل (Code: 21 / profile appears to be in use). */
+function clearChromiumLocks() {
+  const roots = [path.join(DATA_DIR, 'wa-session'), path.join(DATA_DIR, 'wa-session', 'session')];
+  const exact = ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile', 'LOCK', 'DevToolsActivePort'];
+  const removed = [];
+  const walk = (dir, depth) => {
+    if (depth > 3) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(full, depth + 1); continue; }
+      const stale = exact.indexOf(ent.name) >= 0 || /^Singleton/i.test(ent.name) || /^\.com\.google\.Chrome/i.test(ent.name);
+      if (!stale) continue;
+      try { fs.unlinkSync(full); removed.push(path.relative(DATA_DIR, full)); } catch (e) {}
+    }
+  };
+  roots.forEach(r => walk(r, 0));
+  console.log(removed.length ? 'cleared stale chromium locks: ' + removed.join(', ') : 'no stale chromium locks');
+  return removed;
+}
+
+let waRetried = false;
 function startWhatsApp() {
   let wweb;
   try { wweb = require('whatsapp-web.js'); } catch (e) {
@@ -290,6 +315,8 @@ function startWhatsApp() {
     return;
   }
   const { Client, LocalAuth } = wweb;
+  state.status = 'starting';
+  clearChromiumLocks();
   client = new Client({
     authStrategy: new LocalAuth({ dataPath: path.join(DATA_DIR, 'wa-session') }),
     puppeteer: { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
@@ -332,7 +359,17 @@ function startWhatsApp() {
     }
   });
 
-  client.initialize().catch(e => { state.status = 'init-failed'; state.lastError = e.message; console.error(e.message); });
+  client.initialize().catch(e => {
+    const msg = String((e && e.message) || e || '');
+    if (!waRetried && /profile appears to be in use|Singleton|Code: 21|Failed to launch the browser process/i.test(msg)) {
+      waRetried = true;
+      console.error('whatsapp browser failed, clearing profile locks and retrying: ' + msg.split('\n')[0]);
+      try { client.destroy(); } catch (er) {}
+      setTimeout(startWhatsApp, 2000);
+      return;
+    }
+    state.status = 'init-failed'; state.lastError = msg; console.error(msg);
+  });
 }
 
 app.listen(PORT, () => {
