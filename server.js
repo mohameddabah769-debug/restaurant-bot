@@ -13,6 +13,7 @@ const menu = require('./menu.json');
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'orders.json');
+const CALLS_FILE = path.join(DATA_DIR, 'calls.json');
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 const crypto = require('crypto');
 let BRIDGE_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
@@ -24,6 +25,7 @@ if (!BRIDGE_TOKEN) {
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(DATA_FILE)) fs.writeFileSync(DATA_FILE, '[]');
+if (!fs.existsSync(CALLS_FILE)) fs.writeFileSync(CALLS_FILE, '[]');
 if (!process.env.BRIDGE_TOKEN) { try { fs.writeFileSync(path.join(DATA_DIR, 'bridge-token.txt'), BRIDGE_TOKEN); } catch (e) {} }
 
 function readOrders() {
@@ -41,6 +43,12 @@ function upsertOrder(order) {
   else list.unshift(order);
   writeOrders(list);
   return order;
+}
+function readCalls() {
+  try { return JSON.parse(fs.readFileSync(CALLS_FILE, 'utf8')); } catch (e) { return []; }
+}
+function writeCalls(list) {
+  try { fs.writeFileSync(CALLS_FILE, JSON.stringify(list.slice(0, 500), null, 1)); } catch (e) { console.error('save calls failed', e.message); }
 }
 function nextCode(from) {
   const list = readOrders();
@@ -71,7 +79,7 @@ app.use(express.json({ limit: '256kb' }));
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
   res.setHeader('Access-Control-Allow-Headers', 'content-type,x-bridge-token');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
@@ -221,6 +229,44 @@ app.post('/api/public/orders', (req, res) => {
 });
 
 /* مفيش قراءة من غير مفتاح: أي محاولة على مسار الأوردرات بالجيت بترجع 401 فوق */
+/* ---------- نداء الويتر: من صفحة العميل على أي جهاز ---------- */
+app.post('/api/public/calls', (req, res) => {
+  const ip = (req.headers['x-forwarded-for'] || '').toString().split(',')[0].trim() || req.ip || 'unknown';
+  if (!rateLimit('call:' + ip, 10, 10 * 60 * 1000)) return res.status(429).json({ error: 'too many calls, try again later' });
+  if (!rateLimit('callall', 200, 60 * 60 * 1000)) return res.status(429).json({ error: 'too many calls, try again later' });
+  const b = req.body || {};
+  const table = Math.max(1, Math.min(200, parseInt(b.table, 10) || 1));
+  const note = cleanText(b.note, 120);
+  const call = { id: 'c' + Date.now() + Math.floor(Math.random() * 1000), table, note, at: new Date().toISOString(), status: 'open' };
+  const list = readCalls();
+  list.unshift(call);
+  writeCalls(list);
+  res.json({ ok: true, id: call.id, table: call.table, at: call.at });
+});
+app.get('/api/public/calls', (req, res) => res.status(405).json({ error: 'not allowed' }));
+app.get('/api/calls', requireToken, (req, res) => res.json({ calls: readCalls().slice(0, 100) }));
+app.patch('/api/calls/:id', requireToken, (req, res) => {
+  const list = readCalls();
+  const c = list.find(x => x && x.id === req.params.id);
+  if (!c) return res.status(404).json({ error: 'not found' });
+  if (req.body && req.body.status) c.status = String(req.body.status).slice(0, 20);
+  c.updatedAt = new Date().toISOString();
+  writeCalls(list);
+  res.json({ ok: true, call: c });
+});
+app.delete('/api/calls/:id', requireToken, (req, res) => {
+  const list = readCalls();
+  const next = list.filter(x => !(x && x.id === req.params.id));
+  writeCalls(next);
+  res.json({ ok: true, removed: list.length - next.length });
+});
+app.delete('/api/orders/:id', requireToken, (req, res) => {
+  const list = readOrders();
+  const next = list.filter(x => !(x && x.id === req.params.id));
+  writeOrders(next);
+  res.json({ ok: true, removed: list.length - next.length });
+});
+
 app.get('/api/public/orders', (req, res) => res.status(405).json({ error: 'not allowed' }));
 
 app.patch('/api/orders/:id', requireToken, (req, res) => {
